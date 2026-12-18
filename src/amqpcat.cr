@@ -5,10 +5,13 @@ require "mime"
 require "./version"
 
 class AMQPCat
+  DEFAULT_HEARTBEAT = 60
+
   def initialize(uri)
     u = URI.parse(uri)
     p = u.query_params
     p["name"] = "AMQPCat #{VERSION}"
+    p["heartbeat"] = DEFAULT_HEARTBEAT.to_s unless p.has_key?("heartbeat")
     u.query = p.to_s
     @client = AMQP::Client.new(u)
   end
@@ -17,24 +20,106 @@ class AMQPCat
     @client.connect
   end
 
-  def produce(exchange : String, routing_key : String, exchange_type : String, publish_confirm : Bool, props : AMQP::Client::Properties)
-    IO::FileDescriptor.set_blocking(STDIN.fd, false)
-    loop do
-      connection = @client.connect
-      channel = connection.channel
-      open_channel_declare_exchange(connection, exchange, exchange_type)
-      while line = STDIN.gets
-        if publish_confirm
-          channel.basic_publish_confirm line, exchange, routing_key, props: props
-        else
-          channel.basic_publish line, exchange, routing_key, props: props
+  def produce(exchange : String, routing_key : String, exchange_type : String, publish_confirm : Bool, props : AMQP::Client::Properties, input : IO = STDIN, reconnect_delay : Time::Span = 2.seconds)
+    IO::FileDescriptor.set_blocking(input.fd, false) if input.is_a?(IO::FileDescriptor)
+    mutex = Mutex.new
+    connection : AMQP::Client::Connection? = nil
+    channel : AMQP::Client::Channel? = nil
+    eof = false
+    reconnect_ch = Channel(AMQP::Client::Connection).new(1)
+
+    on_drop = ->(dropped : AMQP::Client::Connection) do
+      return if eof
+      select
+      when reconnect_ch.send(dropped)
+      else
+      end
+    end
+
+    spawn do
+      while dropped = reconnect_ch.receive?
+        mutex.synchronize do
+          next if eof || connection != dropped
+          connection = nil
+          channel = nil
+          if res = connect_producer(exchange, exchange_type, reconnect_delay, -> { eof }, &on_drop)
+            connection, channel = res
+          end
         end
       end
-      connection.close
-      break
-    rescue ex
-      STDERR.puts ex.message
-      sleep 2.seconds
+    end
+
+    mutex.synchronize do
+      if res = connect_producer(exchange, exchange_type, reconnect_delay, -> { eof }, &on_drop)
+        connection, channel = res
+      end
+    end
+
+    while line = input.gets
+      loop do
+        conn = nil
+        ch = nil
+        mutex.synchronize do
+          if connection.nil? || connection.try(&.closed?) || channel.nil? || channel.try(&.closed?)
+            connection = nil
+            channel = nil
+            if res = connect_producer(exchange, exchange_type, reconnect_delay, -> { eof }, &on_drop)
+              connection, channel = res
+            end
+          end
+          conn = connection
+          ch = channel
+        end
+        break if conn.nil? || ch.nil?
+        begin
+          if publish_confirm
+            ok = ch.basic_publish_confirm line, exchange, routing_key, props: props
+            raise AMQP::Client::Error.new("Connection closed during publish confirm") if !ok && (conn.closed? || ch.closed?)
+          else
+            ch.basic_publish line, exchange, routing_key, props: props
+          end
+          break
+        rescue ex
+          STDERR.puts ex.message
+          mutex.synchronize do
+            if connection == conn
+              conn.close rescue nil
+              connection = nil
+              channel = nil
+            end
+          end
+          sleep reconnect_delay
+        end
+      end
+    end
+
+    eof = true
+    reconnect_ch.close
+    mutex.synchronize do
+      connection.try { |c| c.close rescue nil }
+    end
+  end
+
+  private def connect_producer(exchange : String, exchange_type : String, reconnect_delay : Time::Span, should_stop : -> Bool, &on_drop : AMQP::Client::Connection -> Nil) : {AMQP::Client::Connection, AMQP::Client::Channel}?
+    loop do
+      return nil if should_stop.call
+      begin
+        conn = @client.connect
+        ch = conn.channel
+        open_channel_declare_exchange(conn, exchange, exchange_type)
+        conn.on_disconnect do |ex|
+          STDERR.puts ex.message
+          on_drop.call(conn)
+        end
+        conn.on_close do |code, text|
+          STDERR.puts "Connection closed by server: #{text} (code #{code})"
+          on_drop.call(conn)
+        end
+        return {conn, ch}
+      rescue ex
+        STDERR.puts ex.message
+        sleep reconnect_delay
+      end
     end
   end
 
