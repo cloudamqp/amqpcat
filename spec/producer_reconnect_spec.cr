@@ -10,6 +10,9 @@ private class MockAMQPServer
   getter connections = 0
   property drop_on_message : Int32? = nil
   property drop_before_ack : Bool = false
+  property drop_after_setup : Bool = false
+  property reject_message : String? = nil
+  property failing_channel_opens = 0
 
   @server : TCPServer
   @active_sockets = [] of TCPSocket
@@ -23,6 +26,10 @@ private class MockAMQPServer
 
   def uri(query : String = "")
     query.empty? ? "amqp://127.0.0.1:#{@port}" : "amqp://127.0.0.1:#{@port}?#{query}"
+  end
+
+  def open_connections
+    @active_sockets.count { |s| !s.closed? }
   end
 
   def drop_all_connections
@@ -40,6 +47,7 @@ private class MockAMQPServer
     until @closed
       client = @server.accept?
       break unless client
+      client.tcp_nodelay = true
       @connections += 1
       @active_sockets << client
       spawn handle_client(client)
@@ -74,11 +82,21 @@ private class MockAMQPServer
       stream.next_frame do |f|
         case f
         when Frame::Channel::Open
+          if @failing_channel_opens > 0
+            @failing_channel_opens -= 1
+            io.write_bytes Frame::Channel::Close.new(f.channel, 504_u16, "CHANNEL_ERROR", 0_u16, 0_u16), IO::ByteFormat::NetworkEndian
+            io.flush
+            next
+          end
           io.write_bytes Frame::Channel::OpenOk.new(f.channel), IO::ByteFormat::NetworkEndian
           io.flush
+          if @drop_after_setup
+            sleep 20.milliseconds # let the client finish its setup
+            return
+          end
         when Frame::Confirm::Select
           confirm_mode = true
-          unless f.no_wait
+          unless f.no_wait?
             io.write_bytes Frame::Confirm::SelectOk.new(f.channel), IO::ByteFormat::NetworkEndian
             io.flush
           end
@@ -95,6 +113,11 @@ private class MockAMQPServer
             @drop_before_ack = false
             io.close
             return
+          end
+          if body == @reject_message
+            io.write_bytes Frame::Channel::Close.new(f.channel, 406_u16, "PRECONDITION_FAILED", 60_u16, 40_u16), IO::ByteFormat::NetworkEndian
+            io.flush
+            next
           end
           @messages << body
           if confirm_mode
@@ -118,6 +141,50 @@ private class MockAMQPServer
   ensure
     io.close rescue nil
   end
+end
+
+private class FailingIO < IO
+  def read(slice : Bytes)
+    raise IO::Error.new("read failed")
+  end
+
+  def write(slice : Bytes) : Nil
+  end
+end
+
+private def wait_for(description, timeout = 5.seconds, &)
+  deadline = Time.instant + timeout
+  until yield
+    fail "Timed out waiting for #{description}" if Time.instant > deadline
+    sleep 5.milliseconds
+  end
+end
+
+# Runs a producer in the background, yields the pipe it reads from, and then
+# waits for it to finish.
+private def with_producer(server, publish_confirm = false, reconnect_delay = 10.milliseconds, &)
+  r, w = IO.pipe
+  done = Channel(Exception?).new(1)
+  spawn do
+    AMQPCat.new(server.uri).produce("", "test-queue", "direct", publish_confirm,
+      AMQP::Client::Properties.new, input: r, reconnect_delay: reconnect_delay)
+    done.send(nil)
+  rescue ex
+    done.send(ex)
+  end
+
+  yield w
+
+  w.close
+  select
+  when ex = done.receive
+    raise ex if ex
+  when timeout(5.seconds)
+    fail "Timed out waiting for the producer to finish"
+  end
+ensure
+  w.try &.close
+  server.close
 end
 
 describe "AMQPCat heartbeat and producer reconnect" do
@@ -148,59 +215,77 @@ describe "AMQPCat heartbeat and producer reconnect" do
 
   it "reconnects producer after idle server EOF and delivers subsequent messages" do
     server = MockAMQPServer.new
-    begin
-      r, w = IO.pipe
-      cat = AMQPCat.new(server.uri)
-      props = AMQP::Client::Properties.new
-
-      done = Channel(Nil).new
-      spawn do
-        cat.produce("", "test-queue", "direct", false, props, input: r, reconnect_delay: 10.milliseconds)
-        done.send(nil)
-      end
-
+    with_producer(server) do |w|
       w.puts "test1"
       w.puts "test2"
-      w.flush
-      sleep 50.milliseconds
-      server.messages.should eq ["test1", "test2"]
+      wait_for("the first messages") { server.messages == ["test1", "test2"] }
 
       # Simulate unexpected server EOF while producer is idle
       server.drop_all_connections
-      sleep 80.milliseconds
-      server.connections.should be >= 2
+      wait_for("a reconnect") { server.connections >= 2 }
 
       w.puts "test3"
-      w.close
-      done.receive
-
-      server.messages.should eq ["test1", "test2", "test3"]
-    ensure
-      server.close
     end
+    server.messages.should eq ["test1", "test2", "test3"]
   end
 
   it "retries the current line when disconnected during publish confirm" do
     server = MockAMQPServer.new
     server.drop_before_ack = true
-    begin
-      r, w = IO.pipe
-      cat = AMQPCat.new(server.uri)
-      props = AMQP::Client::Properties.new
-
-      done = Channel(Nil).new
-      spawn do
-        cat.produce("", "test-queue", "direct", true, props, input: r, reconnect_delay: 10.milliseconds)
-        done.send(nil)
-      end
-
+    with_producer(server, publish_confirm: true) do |w|
       w.puts "retry-me"
       w.puts "after-retry"
-      w.close
-      done.receive
+    end
+    server.connections.should eq 2
+    server.messages.should eq ["retry-me", "after-retry"]
+  end
 
-      server.connections.should be >= 2
-      server.messages.should eq ["retry-me", "after-retry"]
+  it "skips a line rejected by the server and closes the old connection" do
+    server = MockAMQPServer.new
+    server.reject_message = "too-large"
+    with_producer(server, publish_confirm: true) do |w|
+      w.puts "before"
+      w.puts "too-large"
+      w.puts "after"
+      wait_for("the remaining message") { server.messages == ["before", "after"] }
+      wait_for("the old connection to close") { server.open_connections == 1 }
+    end
+    server.connections.should eq 2
+  end
+
+  it "closes connections where the setup failed" do
+    server = MockAMQPServer.new
+    server.failing_channel_opens = 3
+    with_producer(server) do |w|
+      w.puts "test"
+      wait_for("the message") { server.messages == ["test"] }
+      wait_for("failed connections to close") { server.open_connections == 1 }
+    end
+    server.connections.should eq 4
+  end
+
+  it "throttles reconnects when the server drops connections after setup" do
+    server = MockAMQPServer.new
+    server.drop_after_setup = true
+    with_producer(server, reconnect_delay: 100.milliseconds) do
+      wait_for("a reconnect") { server.connections >= 2 }
+      sleep 300.milliseconds
+      server.connections.should be <= 6
+      server.drop_after_setup = false
+    end
+  end
+
+  it "stops reconnecting and closes the connection when reading input fails" do
+    server = MockAMQPServer.new
+    begin
+      cat = AMQPCat.new(server.uri)
+      expect_raises(IO::Error, "read failed") do
+        cat.produce("", "test-queue", "direct", false, AMQP::Client::Properties.new,
+          input: FailingIO.new, reconnect_delay: 10.milliseconds)
+      end
+      wait_for("the connection to close") { server.open_connections == 0 }
+      sleep 50.milliseconds
+      server.connections.should eq 1
     ensure
       server.close
     end
